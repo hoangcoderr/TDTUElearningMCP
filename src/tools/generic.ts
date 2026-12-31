@@ -5,7 +5,7 @@ import { safeStringify } from "../util.js";
 
 /**
  * Gợi ý tham số cho các function thường dùng.
- * (Moodle 3.8 không expose schema của WS function qua API nên ta tự ghi lại.)
+ * (Moodle không expose schema của WS function qua API nên ta tự ghi lại, đối chiếu với mã nguồn Moodle 5.3.)
  */
 const HINTS: Record<string, string> = {
   core_webservice_get_site_info: "() không có tham số",
@@ -13,20 +13,20 @@ const HINTS: Record<string, string> = {
   core_course_get_courses: "{ options?: [{name,value}] }",
   core_course_get_contents: "{ courseid }",
   core_course_get_categories: "{ }",
-  core_course_search_courses: "{ criterianame: 'search'|'modulelist'|'blocklist'|'tagid', criteriavalue, page?, perpage? }",
+  core_course_search_courses: "{ criterianame: 'search'|'modulelist'|'blocklist'|'tagid', criteriavalue, page?, perpage? } — page tính từ 0",
   core_course_get_courses_by_field: "{ field?, value? }",
   core_course_get_recent_courses: "{ userid }",
   core_enrol_get_enrolled_users: "{ courseid } (cần quyền)",
   core_enrol_get_course_enrolment_methods: "{ courseid }",
-  core_calendar_get_action_events_by_timesort: "{ timesortfrom, timesortto } — KHÔNG có param limit",
-  core_calendar_get_action_events_by_courses: "{ courseids: [id,...], timesortfrom?, timesortto? }",
-  core_calendar_get_calendar_events: "{ courseids: [id] }",
+  core_calendar_get_action_events_by_timesort: "{ timesortfrom?, timesortto?, limitnum? (1-50, mặc định 20), aftereventid? }",
+  core_calendar_get_action_events_by_courses: "{ courseids: [id,...], timesortfrom?, timesortto?, limitnum? }",
+  core_calendar_get_calendar_events: "{ events: { courseids: [id] }, options?: { timestart, timeend } }",
   core_calendar_get_calendar_upcoming_view: "{ courseids?: [id] }",
   core_completion_get_activities_completion_status: "{ courseid, userid }",
   core_completion_get_course_completion_status: "{ courseid, userid? }",
   core_user_get_users_by_field: "{ field: 'username'|'id'|'email', values: ['<mssv>'] }",
   core_user_get_user_preferences: "{ userid? }",
-  core_message_get_conversations: "{ userid, limit?, offset? } — KHÔNG truyền 'type'",
+  core_message_get_conversations: "{ userid, limitfrom?, limitnum?, type? }",
   core_message_send_instant_messages: "{ messages: [{ touserid, text, textformat: 1 }] }",
   message_popup_get_popup_notifications: "{ useridto }",
   mod_assign_get_assignments: "{ courseids: [id,...] }",
@@ -38,20 +38,21 @@ const HINTS: Record<string, string> = {
   mod_assign_get_submissions: "{ assignmentids: [id,...] } (cần quyền GV)",
   mod_assign_save_grade: "{ assignmentid, userid, grade, attemptnumber, addattempt, workflowstate?, applytoall, ... } (GV)",
   mod_forum_get_forums_by_courses: "{ courseids: [id,...] }",
-  mod_forum_get_forum_discussions: "{ forumid, page?, perpage? }",
+  mod_forum_get_forum_discussions: "{ forumid, page?, perpage? } — page tính từ 0; id thảo luận là field 'discussion', không phải 'id'",
   mod_forum_get_discussion_posts: "{ discussionid }",
-  mod_forum_add_discussion: "{ forumid, subject, message, messageformat? }",
-  mod_forum_add_discussion_post: "{ discussionid, subject, message, messageformat? }",
+  mod_forum_add_discussion: "{ forumid, subject, message, groupid? } — HÀM GHI",
+  mod_forum_add_discussion_post: "{ postid, subject, message, messageformat? } — HÀM GHI, postid = bài đang trả lời",
   mod_quiz_get_quizzes_by_courses: "{ courseids: [id,...] }",
   mod_quiz_get_quiz_access_information: "{ quizid }",
-  mod_quiz_get_attempt_access_information: "{ quizid }",
-  mod_quiz_get_user_attempts: "{ quizid, attempt?, state? }",
+  mod_quiz_get_attempt_access_information: "{ quizid, attemptid? }",
+  mod_quiz_get_user_quiz_attempts: "{ quizid, status?: 'all'|'finished'|'unfinished' } — mặc định chỉ trả lần đã nộp",
+  mod_quiz_get_user_attempts: "Đã bị Moodle đánh dấu lỗi thời, dùng mod_quiz_get_user_quiz_attempts",
   mod_quiz_get_user_best_grade: "{ quizid }",
   mod_quiz_start_attempt: "{ quizid } — HÀM GHI, sẽ mở attempt thật",
-  mod_quiz_get_attempt_data: "{ attemptid }",
-  mod_quiz_get_attempt_review: "{ attemptid, page? }",
+  mod_quiz_get_attempt_data: "{ attemptid, page } — attempt đang làm, page tính từ 0",
+  mod_quiz_get_attempt_review: "{ attemptid, page? } — attempt đã nộp, bỏ page = mọi trang",
   mod_quiz_save_attempt: "{ attemptid, data: [{ name: '<quiz_layout_field>', value: '...' }] } — HÀM GHI",
-  mod_quiz_process_attempt: "{ attemptid, ... } — HÀM GHI, nộp attempt",
+  mod_quiz_process_attempt: "{ attemptid, data?: [{ name, value }], finishattempt?: true } — HÀM GHI, finishattempt=true là nộp bài",
   mod_resource_get_resources_by_courses: "{ courseids: [id,...] }",
   mod_page_get_pages_by_courses: "{ courseids: [id,...] }",
   mod_book_get_books_by_courses: "{ courseids: [id,...] }",
@@ -60,6 +61,9 @@ const HINTS: Record<string, string> = {
   block_starredcourses_get_starred_courses: "{ userid }",
   webservice_upload: "Dùng tool submit_assignment hoặc uploadFile — gọi POST /webservice/upload.php với param `token`",
 };
+
+/** Số ký tự JSON tối đa mà moodle_call trả về. */
+const MAX_RESPONSE = 200_000;
 
 const WRITE_HINT = [
   "mod_assign_save_submission",
@@ -120,13 +124,13 @@ export function registerGenericTools(server: McpServer): void {
     {
       title: "Gọi bất kỳ webservice function nào",
       description:
-        "Gọi TRỰC TIẾP một webservice function của Moodle bằng tên + params (JSON object). Đây là cửa thoát để dùng đủ 368 function của elearning (tin nhắn, ghi danh, đánh giá, wiki, workshop, SCORM...). Nếu lỗi validate, server sẽ báo tên tham số thiếu/sai — sửa lại params rồi gọi tiếp.",
+        "Gọi TRỰC TIẾP một webservice function của Moodle bằng tên + params (JSON object). Đây là cửa thoát để dùng mọi function mà elearning cho phép (tin nhắn, ghi danh, đánh giá, wiki, workshop, SCORM...). Nếu lỗi validate, server sẽ báo tên tham số thiếu/sai — sửa lại params rồi gọi tiếp.",
       inputSchema: {
         wsfunction: z.string().describe("Tên function, vd: 'mod_forum_get_forums_by_courses'"),
         params: z
           .record(z.string(), z.any())
           .optional()
-          .describe('Object tham số, vd: {"courseids":[55446]}. Mảng/lồng nhau đều được.'),
+          .describe('Object tham số, vd: {"courseids":[1234]}. Mảng/lồng nhau đều được.'),
       },
       annotations: { readOnlyHint: false },
     },
@@ -150,13 +154,18 @@ export function registerGenericTools(server: McpServer): void {
         };
       }
       const data = await api.call(wsfunction, params ?? {});
-      const isBig = JSON.stringify(data).length > 200000;
+      const json = JSON.stringify(data) ?? "null";
+      const isBig = json.length > MAX_RESPONSE;
       return {
         content: [
           {
             type: "text",
             text: isBig
-              ? JSON.stringify({ ghi_chu: "Phản hồi rất lớn, đã cắt gọn", data: String(data).slice(0, 200000) }, null, 2)
+              ? safeStringify({
+                  ghi_chu: `Phản hồi quá lớn (${json.length} ký tự), chỉ giữ ${MAX_RESPONSE} ký tự đầu nên JSON trong "data" bị cắt ngang. Hãy thu hẹp params (ít môn hơn, dùng page/perpage) để lấy đủ.`,
+                  bi_cat: true,
+                  data: json.slice(0, MAX_RESPONSE),
+                })
               : safeStringify(data),
           },
         ],

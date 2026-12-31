@@ -248,15 +248,34 @@ export class MoodleApi {
   }
 
   /** Tải một file từ Moodle (pluginfile/URL) về máy. Tự gắn token nếu là pluginfile. */
-  async downloadFile(fileUrl: string, destPath?: string): Promise<{ path: string; bytes: number }> {
-    let url = fileUrl;
-    if (url.includes("/pluginfile.php") && !/[?&]token=/.test(url)) {
-      const token = await this.ensureToken();
-      url += (url.includes("?") ? "&" : "?") + `token=${encodeURIComponent(token)}`;
-    }
+  async downloadFile(
+    fileUrl: string,
+    destPath?: string,
+    opts: { retry?: boolean } = {},
+  ): Promise<{ path: string; bytes: number }> {
+    const url = await this.withToken(fileUrl);
     const res = await this.rawFetch(url, { method: "GET" });
     if (!res.ok) throw new MoodleError(`Tải file thất bại HTTP ${res.status}: ${fileUrl}`, "http" + res.status);
     const buf = Buffer.from(await res.arrayBuffer());
+
+    // pluginfile.php báo lỗi bằng JSON kèm HTTP 200 — không được lưu nhầm thành file.
+    if (this.isSitePluginfile(url) && (res.headers.get("content-type") ?? "").includes("json")) {
+      let err: any = null;
+      try {
+        err = JSON.parse(buf.toString("utf8"));
+      } catch {
+        /* file .json thật nhưng không parse được: cứ lưu như bình thường */
+      }
+      if (err && typeof err === "object" && err.errorcode && err.error) {
+        if (err.errorcode === "invalidtoken" && opts.retry !== false && !/[?&]token=/.test(fileUrl)) {
+          clearTokenCache(this.cfg);
+          this.token = null;
+          await this.login();
+          return this.downloadFile(fileUrl, destPath, { retry: false });
+        }
+        throw describeError(err);
+      }
+    }
 
     let out = destPath;
     if (!out) {
@@ -268,11 +287,25 @@ export class MoodleApi {
     return { path: out, bytes: buf.length };
   }
 
+  /** URL pluginfile thuộc đúng site đang cấu hình (không gửi token sang host khác). */
+  private isSitePluginfile(fileUrl: string): boolean {
+    try {
+      const u = new URL(fileUrl);
+      return u.origin === new URL(this.cfg.baseUrl).origin && u.pathname.includes("/pluginfile.php");
+    } catch {
+      return false;
+    }
+  }
+
   /** Đính kèm token vào fileurl của Moodle để tải/open trực tiếp. */
   async withToken(fileUrl: string): Promise<string> {
-    if (!fileUrl || !fileUrl.includes("/pluginfile.php") || /[?&]token=/.test(fileUrl)) return fileUrl;
+    if (!this.isSitePluginfile(fileUrl) || /[?&]token=/.test(fileUrl)) return fileUrl;
     const token = await this.ensureToken();
-    return fileUrl + (fileUrl.includes("?") ? "&" : "?") + `token=${encodeURIComponent(token)}`;
+    // Token chỉ có tác dụng qua /webservice/pluginfile.php, không phải /pluginfile.php.
+    const url = fileUrl.includes("/webservice/pluginfile.php")
+      ? fileUrl
+      : fileUrl.replace("/pluginfile.php", "/webservice/pluginfile.php");
+    return url + (url.includes("?") ? "&" : "?") + `token=${encodeURIComponent(token)}`;
   }
 }
 

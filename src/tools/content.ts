@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getApi, cached } from "../state.js";
-import { enrolledCourses } from "./courses.js";
+import { resolveCourses } from "./courses.js";
 import {
   categorize,
   CATEGORY_LABEL,
@@ -10,10 +10,9 @@ import {
   fmtTime,
   mapLimit,
   safeStringify,
-  semesterCourses,
-  detectCurrentSemester,
   stripHtml,
   truncate,
+  tryCall,
 } from "../util.js";
 
 interface ModuleSummary {
@@ -23,6 +22,7 @@ interface ModuleSummary {
   name: string;
   category: ContentCategory;
   url?: string;
+  link?: string;
   files?: { filename: string; fileurl: string; filesize: number; mimetype?: string }[];
   intro?: string;
   completion?: number;
@@ -48,8 +48,9 @@ function summarizeModule(m: any): ModuleSummary {
     name: m.name,
     category: categorize(m.modname),
     url: m.url,
+    link: (m.contents ?? []).find((c: any) => c.type === "url")?.fileurl,
     files: files.length ? files : undefined,
-    intro: m.intro ? truncate(stripHtml(m.intro), 400) || undefined : undefined,
+    intro: truncate(stripHtml(m.description), 400) || undefined,
     completion: m.completion,
   };
 }
@@ -86,6 +87,7 @@ export function registerContentTools(server: McpServer): void {
             ten: m.name,
             mo_ta: m.intro,
             url: m.url,
+            lien_ket: m.link,
             files: m.files?.map((f: any) => ({ ...f, tai_ve: `download_file` })),
           })),
         };
@@ -119,15 +121,11 @@ export function registerContentTools(server: McpServer): void {
       },
     },
     async ({ courseid, loai, gioi_han }) => {
-      const api = getApi();
-      const all = await enrolledCourses();
-      const current = detectCurrentSemester(all);
-      let targets = all;
-      if (courseid) targets = all.filter((c) => c.id === courseid);
-      else if (current) targets = semesterCourses(all, current);
+      const { current, targets } = await resolveCourses(courseid);
+      const canh_bao: string[] = [];
 
       const perCourse = await mapLimit(targets, 4, async (c) => {
-        const sections = await courseContents(c.id).catch(() => [] as any[]);
+        const sections = await tryCall(canh_bao, `Không lấy được nội dung môn ${c.fullname}`, courseContents(c.id), [] as any[]);
         const mods: any[] = [];
         for (const s of sections) for (const m of s.modules ?? []) mods.push({ ...summarizeModule(m), section: s.name, courseid: c.id, course: c.fullname });
         return mods;
@@ -149,6 +147,7 @@ export function registerContentTools(server: McpServer): void {
             ten: m.name,
             mo_ta: m.intro,
             url: m.url,
+            lien_ket: m.link,
             files: m.files,
           }));
       }
@@ -162,6 +161,7 @@ export function registerContentTools(server: McpServer): void {
               hoc_ky: current?.code ?? null,
               so_mon: targets.length,
               tong_muc: flat.length,
+              canh_bao: canh_bao.length ? canh_bao : undefined,
               theo_loai: grouped,
               chu_thich: loai ? undefined : "mỗi key = một loại bài, key 'khac' = phần còn lại",
             }),
@@ -175,7 +175,8 @@ export function registerContentTools(server: McpServer): void {
     "list_announcements",
     {
       title: "Thông báo / Diễn đàn",
-      description: "Lấy các thông báo (Announcements) và thảo luận mới nhất của diễn đàn trong một môn hoặc toàn bộ học kỳ hiện tại.",
+      description:
+        "Lấy các thông báo (Announcements) và thảo luận mới nhất của diễn đàn trong một môn, hoặc toàn bộ học kỳ hiện tại kèm thông báo chung của trường.",
       inputSchema: {
         courseid: z.number().int().optional().describe("ID môn. Bỏ trống = học kỳ hiện tại"),
         gioi_han: z.number().int().min(1).max(50).optional().describe("Số thảo luận tối đa mỗi forum (mặc định 10)"),
@@ -183,32 +184,42 @@ export function registerContentTools(server: McpServer): void {
     },
     async ({ courseid, gioi_han }) => {
       const api = getApi();
-      const all = await enrolledCourses();
-      const current = detectCurrentSemester(all);
-      let targets = all;
-      if (courseid) targets = all.filter((c) => c.id === courseid);
-      else if (current) targets = semesterCourses(all, current);
-      targets = targets.slice(0, 60);
+      const { current, targets } = await resolveCourses(courseid);
+      const canh_bao: string[] = [];
+      const sources: { id: number; fullname: string }[] = targets.slice(0, 60);
+      if (!courseid) {
+        // Trang chủ của site là một "môn" đặc biệt, chứa tin tức chung toàn trường.
+        const siteid = Number((await api.siteInfo()).siteid ?? 1);
+        sources.unshift({ id: siteid, fullname: "Thông báo chung toàn trường" });
+      }
 
-      const results = await mapLimit(targets, 4, async (c) => {
-        const forums: any[] = await api.call("mod_forum_get_forums_by_courses", { courseids: [c.id] }).catch(() => []);
+      const results = await mapLimit(sources, 4, async (c) => {
+        const forums: any[] = await tryCall(
+          canh_bao,
+          `Không lấy được diễn đàn của ${c.fullname}`,
+          api.call("mod_forum_get_forums_by_courses", { courseids: [c.id] }),
+          [],
+        );
         if (!forums.length) return null;
         const discussions = await mapLimit(forums, 3, async (f) => {
-          const d: any = await api
-            .call("mod_forum_get_forum_discussions", { forumid: f.id, page: 1, perpage: gioi_han ?? 10 })
-            .catch(() => ({ discussions: [] }));
+          const d: any = await tryCall(
+            canh_bao,
+            `Không đọc được diễn đàn ${f.name} (${c.fullname})`,
+            api.call("mod_forum_get_forum_discussions", { forumid: f.id, page: 0, perpage: gioi_han ?? 10 }),
+            { discussions: [] },
+          );
           return {
             forumid: f.id,
             ten_forum: f.name,
             tong_thao_luan: (d.discussions ?? []).length,
             thao_luan: (d.discussions ?? []).map((x: any) => ({
-              discussionid: x.discussions?.[0] ?? x.id,
+              discussionid: x.discussion,
               tieu_de: x.name,
               tac_gia: x.userfullname,
-              tao_luc: fmtTime(x.timecreated),
+              tao_luc: fmtTime(x.created),
               cap_nhat: fmtTime(x.timemodified),
               so_bai: x.numreplies,
-              noi_dung: truncate(stripHtml(x.message ?? x.discussionmessage ?? ""), 600),
+              noi_dung: truncate(stripHtml(x.message), 600),
             })),
           };
         });
@@ -216,7 +227,7 @@ export function registerContentTools(server: McpServer): void {
       });
 
       const out = results.filter(Boolean);
-      return { content: [{ type: "text", text: safeStringify({ hoc_ky: current?.code ?? null, ket_qua: out }) }] };
+      return { content: [{ type: "text", text: safeStringify({ hoc_ky: current?.code ?? null, canh_bao: canh_bao.length ? canh_bao : undefined, ket_qua: out }) }] };
     },
   );
 
@@ -227,7 +238,7 @@ export function registerContentTools(server: McpServer): void {
       description: "Lấy danh sách thảo luận của một forum cụ thể (forumid lấy từ list_announcements hoặc get_course_contents).",
       inputSchema: {
         forumid: z.number().int(),
-        page: z.number().int().min(1).optional(),
+        page: z.number().int().min(1).optional().describe("Trang, bắt đầu từ 1"),
         perpage: z.number().int().min(1).max(100).optional(),
       },
     },
@@ -235,7 +246,7 @@ export function registerContentTools(server: McpServer): void {
       const api = getApi();
       const d: any = await api.call("mod_forum_get_forum_discussions", {
         forumid,
-        page: page ?? 1,
+        page: (page ?? 1) - 1, // Moodle đánh số trang từ 0
         perpage: perpage ?? 20,
       });
       return {
@@ -246,12 +257,12 @@ export function registerContentTools(server: McpServer): void {
               forumid,
               tong: (d.discussions ?? []).length,
               thao_luan: (d.discussions ?? []).map((x: any) => ({
-                discussionid: x.id,
+                discussionid: x.discussion,
                 tieu_de: x.name,
                 tac_gia: x.userfullname,
-                tao_luc: fmtTime(x.timecreated),
+                tao_luc: fmtTime(x.created),
                 so_bai: x.numreplies,
-                noi_dung: stripHtml(x.message ?? ""),
+                noi_dung: stripHtml(x.message),
               })),
             }),
           },

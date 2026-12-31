@@ -1,7 +1,8 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getApi, cached } from "../state.js";
-import { detectCurrentSemester, fmtTime, parseSemester, semesterCourses, safeStringify } from "../util.js";
+import { detectCurrentSemester, fmtTime, parseSemester, Semester, semesterCourses, safeStringify, tryCall } from "../util.js";
+import { MoodleError } from "../moodle.js";
 
 export interface EnrolledCourse {
   id: number;
@@ -24,6 +25,20 @@ async function enrolledCourses(): Promise<EnrolledCourse[]> {
 }
 
 export { enrolledCourses };
+
+/** Các môn cần xử lý: 1 môn nếu có courseid, ngược lại là học kỳ hiện tại (hoặc tất cả nếu không rõ học kỳ). */
+export async function resolveCourses(courseid?: number): Promise<{ current: Semester | null; targets: EnrolledCourse[] }> {
+  const all = await enrolledCourses();
+  const current = detectCurrentSemester(all);
+  if (courseid) {
+    const targets = all.filter((c) => c.id === courseid);
+    if (!targets.length) {
+      throw new MoodleError(`Bạn không ghi danh môn có id ${courseid}. Dùng list_courses để lấy id đúng.`, "notenrolled");
+    }
+    return { current, targets };
+  }
+  return { current, targets: current ? semesterCourses(all, current) : all };
+}
 
 export function registerCourseTools(server: McpServer): void {
   server.registerTool(
@@ -122,12 +137,13 @@ export function registerCourseTools(server: McpServer): void {
       }
       const inSemester = semesterCourses(courses, current);
       const ids = inSemester.map((c) => c.id);
-      let assignments: any = { courses: [] };
-      try {
-        assignments = await api.call("mod_assign_get_assignments", { courseids: ids });
-      } catch (e) {
-        /* bỏ qua nếu không có bài tập */
-      }
+      const canh_bao: string[] = [];
+      const assignments: any = await tryCall(
+        canh_bao,
+        "Không lấy được danh sách bài tập",
+        api.call("mod_assign_get_assignments", { courseids: ids }),
+        { courses: [] },
+      );
       const now = Math.floor(Date.now() / 1000);
       const allAssignments: any[] = (assignments.courses ?? []).flatMap((c: any) =>
         (c.assignments ?? []).map((a: any) => ({ ...a, _course: c.fullname })),
@@ -143,6 +159,7 @@ export function registerCourseTools(server: McpServer): void {
               so_mon: inSemester.length,
               so_bai_tap: allAssignments.length,
               bai_tap_con_han: open.length,
+              canh_bao: canh_bao.length ? canh_bao : undefined,
               mon_hoc: inSemester.map((c) => ({ id: c.id, ten_mon: c.fullname })),
               bai_tap_sap_het_han: open
                 .sort((a, b) => (a.duedate || 1e12) - (b.duedate || 1e12))
@@ -167,7 +184,7 @@ export function registerCourseTools(server: McpServer): void {
       description: "Tìm kiếm môn học trên toàn site elearning (không giới hạn môn mình đã ghi danh).",
       inputSchema: {
         query: z.string().describe("Từ khóa tìm kiếm, vd: 'Bảo mật'"),
-        page: z.number().int().min(1).optional(),
+        page: z.number().int().min(1).optional().describe("Trang, bắt đầu từ 1"),
         perpage: z.number().int().min(1).max(100).optional(),
       },
     },
@@ -176,7 +193,7 @@ export function registerCourseTools(server: McpServer): void {
       const data = await api.call("core_course_search_courses", {
         criterianame: "search",
         criteriavalue: query,
-        page: page ?? 1,
+        page: (page ?? 1) - 1, // Moodle đánh số trang từ 0
         perpage: perpage ?? 20,
       });
       return {
@@ -189,7 +206,8 @@ export function registerCourseTools(server: McpServer): void {
                 id: c.id,
                 ten_mon: c.fullname,
                 shortname: c.shortname,
-                can_phan: c.canenrol ?? c.enrolledusercount,
+                danh_muc: c.categoryname,
+                cach_ghi_danh: c.enrollmentmethods,
               })),
             }),
           },

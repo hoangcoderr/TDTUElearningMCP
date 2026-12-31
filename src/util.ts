@@ -119,19 +119,35 @@ export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, in
   return out;
 }
 
+/**
+ * Chạy một lời gọi phụ: nếu lỗi thì ghi vào `warnings` và dùng giá trị thay thế,
+ * để kết quả rỗng không bị hiểu nhầm là "không có gì".
+ */
+export async function tryCall<T>(warnings: string[], label: string, call: Promise<T>, fallback: T): Promise<T> {
+  try {
+    return await call;
+  } catch (e) {
+    warnings.push(`${label}: ${e instanceof Error ? e.message : String(e)}`);
+    return fallback;
+  }
+}
+
 /** Bóc HTML cơ bản để đọc được mô tả bài tập. */
 export function stripHtml(html: string | null | undefined): string {
   if (!html) return "";
   return html
+    .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|div|li|h[1-6])>/gi, "\n")
     .replace(/<[^>]+>/g, "")
     .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
-    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
+    .replace(/&[nm]dash;/g, "-")
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&#x([\da-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&amp;/g, "&")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }

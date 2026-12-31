@@ -1,8 +1,12 @@
 # TDTU eLearning MCP
 
-MCP server (stdio) cho **elearning.tdtu.edu.vn** (Moodle 3.8). Cho phép trợ lý AI
+MCP server (stdio) cho **elearning.tdtu.edu.vn** (Moodle 5.3). Cho phép trợ lý AI
 truy cập và thao tác với tài nguyên học tập của bạn: xem môn học, nội dung, hạn nộp,
 bài đã nộp, điểm, lịch học, thông báo và **nộp bài / làm quiz**.
+
+> **Trường đã đổi hệ thống (12/2026).** `elearning.tdtu.edu.vn` giờ là một bản Moodle mới:
+> mọi ID môn/bài tập cũ không còn dùng được. Trạng thái bài đã nộp vẫn còn nhưng **file đã nộp
+> thì không**; dữ liệu cũ nằm ở `https://elearning-old.tdtu.edu.vn` (chỉ xem, phải dùng mạng trường).
 
 ## Tính năng
 
@@ -10,7 +14,7 @@ bài đã nộp, điểm, lịch học, thông báo và **nộp bài / làm quiz
 - **Môn học**: `list_courses`, `get_current_semester`, `search_courses`.
 - **Nội dung môn**: `get_course_contents`, `list_content_by_type`
   (tài liệu / liên kết / bài nộp / quiz / thông báo).
-- **Diễn đàn**: `list_announcements`, `get_forum_discussions`.
+- **Diễn đàn**: `list_announcements` (gồm cả thông báo chung của trường), `get_forum_discussions`.
 - **Bài tập**: `list_assignments`, `get_submission_status`, `submit_assignment`,
   `get_assignment_detail`.
 - **Deadline / lịch**: `get_upcoming_deadlines`.
@@ -19,13 +23,13 @@ bài đã nộp, điểm, lịch học, thông báo và **nộp bài / làm quiz
 - **Trao đổi**: `list_notifications`, `list_messages`.
 - **File**: `download_file`, `get_file_link`.
 - **Toàn bộ webservice**: `moodle_functions`, `moodle_call`, `moodle_hints`
-  (đủ 368 function mà site cho phép).
+  (mọi function mà site cho phép, hiện là 443).
 
 ## Yêu cầu
 
 - Node.js >= 18 (khuyến nghị 22+)
 - Tài khoản elearning.tdtu.edu.vn đã được kích hoạt webservice mobile
-  (site đã bật sẵn, sinh viên dùng được ~368 function).
+  (site đã bật sẵn cho sinh viên).
 
 ## Cài đặt
 
@@ -57,7 +61,7 @@ cp .env.example .env
 # sửa TDTU_MSSV và TDTU_PASSWORD
 ```
 
-Khi chạy, server sẽ load `.env` tự động? Bạn cần tự export. Cách đơn giản:
+Server **không** tự đọc `.env`, bạn cần tự export. Cách đơn giản:
 
 ```bash
 export $(grep -v '^#' .env | xargs)
@@ -126,18 +130,21 @@ Sửa `~/.config/opencode/opencode.json` (tạo mới nếu chưa có):
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "tdtu-elearning": {
-      "type": "local",
-      "command": ["node", "/ABS/PATH/TO/tdtu-mcp/dist/index.js"],
-      "environment": {
-        "TDTU_MSSV": "your_student_id",
-        "TDTU_PASSWORD": "your_password"
-      },
-      "enabled": true
+    "servers": {
+      "tdtu-elearning": {
+        "type": "local",
+        "command": ["node", "/ABS/PATH/TO/tdtu-mcp/dist/index.js"],
+        "environment": {
+          "TDTU_MSSV": "your_student_id",
+          "TDTU_PASSWORD": "your_password"
+        }
+      }
     }
   }
 }
 ```
+
+(OpenCode bản cũ đặt `tdtu-elearning` ngay dưới `mcp`, không có `servers`.)
 
 ### Claude Desktop
 Sửa `~/.config/Claude/claude_desktop_config.json`:
@@ -192,7 +199,7 @@ Vài prompt gợi ý sau khi dán config vào Cursor/VSCode/Claude:
 - "Cho tôi xem toàn bộ bài nộp chưa nộp trong môn Bảo mật máy tính."
 - "Tải về file PDF đề bài của assignment Lab5."
 - "Xem điểm của tôi ở các môn học kỳ này."
-- "Nộp bài cho assignment 218861 với file /path/to/lab5.zip."
+- "Nộp bài Lab5 môn Bảo mật máy tính với file /path/to/lab5.zip."
 
 ## Danh sách tool
 
@@ -206,7 +213,7 @@ Vài prompt gợi ý sau khi dán config vào Cursor/VSCode/Claude:
 | `list_content_by_type` | Gom nội dung theo loại ở nhiều môn |
 | `list_announcements` / `get_forum_discussions` | Thông báo & diễn đàn |
 | `list_assignments` | DS bài nộp (lọc theo hạn và trạng thái) |
-| `get_submission_status` | Trạng thái bài đã nộp, file, điểm |
+| `get_submission_status` | Trạng thái bài đã nộp, file, điểm, nhận xét, còn sửa được không |
 | `submit_assignment` | Nộp bài (file / online text), `submit` để nộp chính thức |
 | `get_assignment_detail` | Mô tả, file đính kèm, hạn nộp |
 | `get_upcoming_deadlines` | Hạn nộp + sự kiện lịch trong N ngày |
@@ -224,6 +231,7 @@ Vài prompt gợi ý sau khi dán config vào Cursor/VSCode/Claude:
 - **Moodle TDTU đang tắt chế độ nháp (`submissiondrafts=0`)**:
   `submit_assignment` với `submit=false` vẫn sẽ tạo bài ở trạng thái `submitted`.
   Dùng `submit=true` để chắc chắn gọi submit for grading.
+- Nộp lại bằng file mới sẽ **thay thế** các file đã nộp trước đó.
 - `submit_assignment` tự kiểm tra `submissionsenabled`/`locked`: nếu bài đã đóng
   hoặc khoá sẽ báo rõ lý do.
 - `start_quiz_attempt` mở attempt thật và **bị tính vào giới hạn số lần làm** —
@@ -243,6 +251,9 @@ Vài prompt gợi ý sau khi dán config vào Cursor/VSCode/Claude:
 | `Unexpected keys` từ Moodle | Gọi function sai tên tham số | Dùng `moodle_hints` hoặc đọc `Chi tiết` trong tool result |
 | `No permission` | Function yêu quyền giảng viên | VD: `mod_assign_get_submissions`, `mod_assign_save_grade` |
 | Upload thất bại | File quá lớn hoặc không hỗ trợ `filearea=draft` | Kiểm tra dung lượng, thử `mod_assign_save_submission` qua `moodle_call` |
+| Kết quả có `canh_bao` | Một phần dữ liệu không lấy được | Kết quả đang **thiếu**, không phải "không có gì"; đọc nội dung cảnh báo rồi thử lại |
+| `Không ghi danh môn` / không tìm thấy bài tập | Dùng ID của hệ thống cũ | Lấy lại ID bằng `list_courses` / `list_assignments` |
+| Bài đã nộp nhưng `files` rỗng | Nộp trước khi trường đổi hệ thống | Xem file ở `elearning-old.tdtu.edu.vn` (mạng trường) |
 | Mất kết nối | Mạng hoặc site bảo trì | Kiểm tra `TDTU_ELEARNING_URL`, bật lại khi site back |
 
 ## Cấu trúc dự án
@@ -262,7 +273,9 @@ tdtu-mcp/
 │       ├── academics.ts
 │       └── generic.ts
 ├── dist/                   # build output
-├── test/                   # e2e scripts (cần env thật)
+├── test/
+│   ├── e2e.mjs             # test mọi tool đọc (cần tài khoản thật)
+│   └── submit.mjs          # NỘP BÀI THẬT, phải chỉ rõ assignid và file
 ├── configs/                # config mẫu cho client
 ├── .env.example
 └── README.md
@@ -272,6 +285,6 @@ tdtu-mcp/
 
 ```bash
 npm run build   # compile TypeScript -> dist/
-npm test        # chạy script e2e (cần TDTU_MSSV/TDTU_PASSWORD)
+npm test        # test mọi tool đọc, không nộp bài/không mở quiz (cần TDTU_MSSV/TDTU_PASSWORD)
 node dist/index.js --help
 ```
