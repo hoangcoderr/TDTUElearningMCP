@@ -2,19 +2,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { getApi, cached } from "../state.js";
-import { enrolledCourses } from "./courses.js";
+import { getApi } from "../state.js";
+import { enrolledCourses, resolveCourses } from "./courses.js";
 import {
-  detectCurrentSemester,
   fmtDate,
   fmtTime,
   mapLimit,
   nowSec,
-  parseSemester,
   safeStringify,
-  semesterCourses,
   stripHtml,
   truncate,
+  tryCall,
 } from "../util.js";
 import { MoodleError } from "../moodle.js";
 
@@ -34,6 +32,7 @@ interface AssignRow {
 }
 
 const STATUS_LABEL: Record<string, string> = {
+  new: "Chưa nộp",
   never: "Chưa nộp",
   draft: "Bản nháp",
   submitted: "Đã nộp",
@@ -44,6 +43,13 @@ const STATUS_LABEL: Record<string, string> = {
   reopened: "Đã mở lại",
 };
 
+/**
+ * TDTU chuyển sang Moodle mới cuối tháng 12/2026: trạng thái bài nộp được mang sang
+ * nhưng file thì không, chúng nằm ở site cũ (chỉ xem, cần mạng trường).
+ */
+const MIGRATED_AT = Date.UTC(2026, 11, 30) / 1000;
+const OLD_SITE = "https://elearning-old.tdtu.edu.vn";
+
 function assignState(a: AssignRow, now = nowSec()): "chua_mo" | "con_han" | "het_han" | "het_han_nop" {
   if (a.allowsubmissionsfromdate && now < a.allowsubmissionsfromdate) return "chua_mo";
   if (a.cutoffdate && now >= a.cutoffdate) return "het_han_nop";
@@ -51,13 +57,13 @@ function assignState(a: AssignRow, now = nowSec()): "chua_mo" | "con_han" | "het
   return "con_han";
 }
 
-async function fetchAssignments(courseids: number[]): Promise<AssignRow[]> {
+export async function fetchAssignments(courseids: number[]): Promise<AssignRow[]> {
   if (!courseids.length) return [];
   const api = getApi();
   const chunks: number[][] = [];
   for (let i = 0; i < courseids.length; i += 25) chunks.push(courseids.slice(i, i + 25));
   const results = await mapLimit(chunks, 3, async (ids) => {
-    const data = await api.call("mod_assign_get_assignments", { courseids: ids }).catch(() => ({ courses: [] }));
+    const data = await api.call("mod_assign_get_assignments", { courseids: ids });
     return (data.courses ?? []).flatMap((c: any) =>
       (c.assignments ?? []).map((a: any) => ({ ...a, _course: c.fullname } as AssignRow)),
     );
@@ -70,8 +76,13 @@ export async function submissionStatus(assignid: number, userid?: number): Promi
   return api.call("mod_assign_get_submission_status", { assignid, userid: userid ?? undefined });
 }
 
+/** Bài nộp của sinh viên; bài nhóm thì Moodle để trong teamsubmission. */
+function submissionOf(status: any): any {
+  return status?.lastattempt?.teamsubmission ?? status?.lastattempt?.submission ?? null;
+}
+
 function extractSubmittedFiles(status: any): any[] {
-  const plugins: any[] = status?.lastattempt?.submission?.plugins ?? [];
+  const plugins: any[] = submissionOf(status)?.plugins ?? [];
   const files: any[] = [];
   for (const p of plugins) {
     for (const fa of p.fileareas ?? []) {
@@ -83,18 +94,38 @@ function extractSubmittedFiles(status: any): any[] {
 
 function briefStatus(status: any): any {
   const la = status?.lastattempt ?? {};
-  const sub = la.submission ?? {};
+  const sub = submissionOf(status) ?? {};
+  const da_nop = sub.status === "submitted";
+  const files = extractSubmittedFiles(status);
+  const nopFile = (sub.plugins ?? []).some((p: any) => p.type === "file");
+  const fb = status?.feedback;
+  const nhanXet = (fb?.plugins ?? [])
+    .flatMap((p: any) => p.editorfields ?? [])
+    .map((e: any) => stripHtml(e.text))
+    .filter(Boolean)
+    .join("\n");
+
+  const luu_y: string[] = [];
+  if (da_nop) luu_y.push(la.canedit ? "Đã nộp, vẫn còn sửa/nộp lại được." : "Đã nộp, không thể sửa nữa.");
+  if (da_nop && nopFile && !files.length && sub.timemodified < MIGRATED_AT) {
+    luu_y.push(`Bài nộp trước khi trường đổi hệ thống nên không thấy file ở đây; xem file tại ${OLD_SITE} (cần mạng trường).`);
+  }
+
   return {
-    trang_thai: STATUS_LABEL[sub.status ?? ""] ?? sub.status,
-    da_nop: sub.status === "submitted",
+    trang_thai: STATUS_LABEL[sub.status ?? "new"] ?? sub.status,
+    da_nop,
     cho_phep_nop: !!la.submissionsenabled,
     co_the_nop: !!la.cansubmit,
+    co_the_sua: !!la.canedit,
     da_khoa: !!la.locked,
     da_cham_diem: !!la.graded,
     tinh_trang_cham: la.gradingstatus,
+    diem: stripHtml(fb?.gradefordisplay) || undefined,
+    cham_luc: fmtTime(fb?.gradeddate) || undefined,
+    nhan_xet: nhanXet || undefined,
     lan_sua_cuoi: fmtTime(sub.timemodified),
-    files: extractSubmittedFiles(status).map((f) => ({ ten: f.filename, kich_thuoc: f.filesize, url: f.fileurl })),
-    luu_y: la.cansubmit === false && la.locked === false && sub.status === "submitted" ? "Đã nộp, không thể sửa nữa." : undefined,
+    files: files.map((f) => ({ ten: f.filename, kich_thuoc: f.filesize, url: f.fileurl })),
+    luu_y: luu_y.length ? luu_y.join(" ") : undefined,
   };
 }
 
@@ -110,32 +141,31 @@ export function registerAssignmentTools(server: McpServer): void {
         trang_thai: z
           .enum(["tat_ca", "con_han", "het_han", "chua_mo"])
           .optional()
-          .describe("Lọc theo hạn nộp. Mặc định tat_ca"),
+          .describe("Lọc theo hạn nộp. Mặc định tat_ca. het_han gồm cả bài đã đóng hẳn (het_han_nop)"),
         voi_trang_thai_nop: z
           .boolean()
           .optional()
-          .describe("Gọi thêm API xem từng bài đã nộp gì (chậm hơn, giới hạn 40 bài)"),
+          .describe("Gọi thêm API xem từng bài đã nộp gì (chậm hơn)"),
         gioi_han: z.number().int().min(1).max(300).optional(),
       },
     },
     async ({ courseid, trang_thai, voi_trang_thai_nop, gioi_han }) => {
-      const all = await enrolledCourses();
-      const current = detectCurrentSemester(all);
-      let targets = all;
-      if (courseid) targets = all.filter((c) => c.id === courseid);
-      else if (current) targets = semesterCourses(all, current);
+      const { current, targets } = await resolveCourses(courseid);
+      const canh_bao: string[] = [];
 
       const assigns = await fetchAssignments(targets.map((c) => c.id));
       const now = nowSec();
       let rows = assigns.map((a) => ({ a, state: assignState(a, now) }));
-      if (trang_thai && trang_thai !== "tat_ca") rows = rows.filter((r) => r.state === trang_thai);
+      if (trang_thai && trang_thai !== "tat_ca") {
+        rows = rows.filter((r) => r.state === trang_thai || (trang_thai === "het_han" && r.state === "het_han_nop"));
+      }
       rows.sort((x, y) => (x.a.duedate || 1e12) - (y.a.duedate || 1e12));
 
       const limited = rows.slice(0, gioi_han ?? 100);
       let withStatus: any[] = limited.map(({ a, state }) => ({ a, state, st: null as any }));
       if (voi_trang_thai_nop) {
         withStatus = await mapLimit(limited, 5, async ({ a, state }) => {
-          const st = await submissionStatus(a.id).catch(() => null);
+          const st = await tryCall(canh_bao, `Không xem được bài nộp của ${a.name} (${a.id})`, submissionStatus(a.id), null);
           return { a, state, st };
         });
       }
@@ -149,6 +179,7 @@ export function registerAssignmentTools(server: McpServer): void {
               tong_mon: targets.length,
               tong_bai_tap: assigns.length,
               hien_thi: withStatus.length,
+              canh_bao: canh_bao.length ? canh_bao : undefined,
               bai_tap: withStatus.map(({ a, state, st }) => ({
                 assignid: a.id,
                 courseid: a.course,
@@ -183,6 +214,7 @@ export function registerAssignmentTools(server: McpServer): void {
     },
     async ({ assignid, userid }) => {
       const st = await submissionStatus(assignid, userid);
+      const sub = submissionOf(st);
       return {
         content: [
           {
@@ -190,15 +222,9 @@ export function registerAssignmentTools(server: McpServer): void {
             text: safeStringify({
               assignid,
               ...briefStatus(st),
-              chi_tiet: st?.lastattempt?.submission
-                ? {
-                    submissionid: st.lastattempt.submission.id,
-                    attemptnumber: st.lastattempt.submission.attemptnumber,
-                    status: st.lastattempt.submission.status,
-                  }
-                : null,
+              chi_tiet: sub ? { submissionid: sub.id, attemptnumber: sub.attemptnumber, status: sub.status } : null,
               canh_bao: st?.warnings?.length ? st.warnings : undefined,
-              plugin: st?.lastattempt?.submission?.plugins?.map((p: any) => ({
+              plugin: sub?.plugins?.map((p: any) => ({
                 ten: p.name,
                 kieu: p.type,
                 areas: (p.fileareas ?? []).map((fa: any) => ({
@@ -210,7 +236,7 @@ export function registerAssignmentTools(server: McpServer): void {
                     url: f.fileurl,
                   })),
                 })),
-                fields: p.fields,
+                noi_dung: p.editorfields?.map((e: any) => ({ ten: e.name, noi_dung: stripHtml(e.text) })),
               })),
             }),
           },
@@ -331,29 +357,32 @@ export function registerAssignmentTools(server: McpServer): void {
       inputSchema: { assignid: z.number().int() },
     },
     async ({ assignid }) => {
+      const canh_bao: string[] = [];
       const all = await enrolledCourses();
-      const current = detectCurrentSemester(all);
-      const scope = current ? semesterCourses(all, current) : all;
-      const assigns = await fetchAssignments(scope.map((c) => c.id));
+      const assigns = await fetchAssignments(all.map((c) => c.id));
       const a = assigns.find((x) => x.id === assignid);
-      const st = await submissionStatus(assignid).catch(() => null);
+      if (!a) {
+        throw new MoodleError(`Không tìm thấy bài tập ${assignid} trong các môn của bạn. Dùng list_assignments để lấy id đúng.`, "assignnotfound");
+      }
+      const st = await tryCall(canh_bao, "Không xem được trạng thái nộp", submissionStatus(assignid), null);
       return {
         content: [
           {
             type: "text",
             text: safeStringify({
               assignid,
-              found: !!a,
-              ten_bai: a?.name,
-              mon: a?._course,
-              courseid: a?.course,
-              de_bai: a?.intro ? stripHtml(a.intro) : null,
-              han_nop: fmtDate(a?.duedate),
-              han_nop_gio: fmtTime(a?.duedate),
-              han_nop_cuoi: a?.cutoffdate ? fmtTime(a.cutoffdate) : null,
-              mo_nop_tu: fmtTime(a?.allowsubmissionsfromdate),
-              diem_toi_da: a?.grade,
-              file_dinh_kem: (a?.introattachments ?? []).map((f) => ({
+              found: true,
+              ten_bai: a.name,
+              mon: a._course,
+              courseid: a.course,
+              de_bai: a.intro ? stripHtml(a.intro) : null,
+              han_nop: fmtDate(a.duedate),
+              han_nop_gio: fmtTime(a.duedate),
+              han_nop_cuoi: a.cutoffdate ? fmtTime(a.cutoffdate) : null,
+              mo_nop_tu: fmtTime(a.allowsubmissionsfromdate),
+              diem_toi_da: a.grade,
+              canh_bao: canh_bao.length ? canh_bao : undefined,
+              file_dinh_kem: (a.introattachments ?? []).map((f) => ({
                 ten: f.filename,
                 size: f.filesize,
                 url: f.fileurl,
